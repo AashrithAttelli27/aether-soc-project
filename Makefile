@@ -1,8 +1,10 @@
 # Project-level Makefile
 # Usage: make lint | make sim | make clean
 
+# -Wno-DECLFILENAME: kebab-case filenames (Decision 13) can't match SV
+# identifiers exactly since SV disallows hyphens
 lint:
-	verilator --lint-only -Wall rtl/cpu/fetch/counter.sv
+	verilator --lint-only -Wall -Wno-DECLFILENAME rtl/cpu/fetch/counter.sv rtl/interconnect/axi4/axi4-interface.sv
 
 sim:
 	$(MAKE) -C tb/cpu/fetch
