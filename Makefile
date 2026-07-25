@@ -3,13 +3,20 @@
 
 # -Wno-DECLFILENAME: kebab-case filenames (Decision 13) can't match SV
 # identifiers exactly since SV disallows hyphens
+
+.PHONY: lint sim clean
+
+RTL_SOURCES = $(shell find rtl -name '*.sv')
+
 lint:
-	verilator --lint-only -Wall -Wno-DECLFILENAME rtl/cpu/fetch/counter.sv rtl/interconnect/axi4/axi4-interface.sv
+	verilator --lint-only -Wall -Wno-DECLFILENAME $(RTL_SOURCES)
+
+TB_DIRS = $(dir $(shell find tb -name Makefile))
 
 sim:
-	$(MAKE) -C tb/cpu/fetch
+	@for d in $(TB_DIRS); do $(MAKE) -C $$d || exit 1; done
 
 clean:
-	$(MAKE) -C tb/cpu/fetch clean
-	rm -rf tb/cpu/fetch/sim_build
-	rm -f tb/cpu/fetch/results.xml
+	@for d in $(TB_DIRS); do $(MAKE) -C $$d clean || exit 1; done
+	rm -rf $(addsuffix sim_build,$(TB_DIRS))
+	rm -f $(addsuffix results.xml,$(TB_DIRS))
