@@ -11,73 +11,217 @@
 
 ## Current State
 
-- **Phase:** Week 2 — Phase 2 (CPU Core), Step 6 (Fetch) **complete**; Step 7 (Decode) next
+- **Phase:** Phase 2 (CPU Core), Step 7 (Decode) — output bundle fully derived, RTL not yet started
 - **Decisions:** All locked (14 top-level + sub-decisions 7b, 7c, 8e — see *Locked Design Decisions*)
-- **Summer target:** Steps 1–42 (OoO CPU + AI accelerator + FPGA bring-up + first Tiny Tapeout candidate); **holding to original plan/timeline as of this update**
+- **Summer target:** Steps 1–42 (OoO CPU + AI accelerator + FPGA bring-up + first Tiny Tapeout candidate)
+- **Schedule reality check (2026-08-08):** 7 of 42 steps done at roughly the 4-week mark. The original 8-week table below is retained as the *intended ordering*, but the calendar is no longer tracking it. Steps 6–7 absorbed significant build-system and first-principles time that later steps should not repeat. Do not silently re-assert "on track" in future updates — re-scope explicitly if needed. Phase 2 (Steps 6–18) is the priority; Phases 5–7 are the natural trim points if time runs short.
 - **FPGA decision:** deliberately deferred; do not raise board/BRAM questions again until Step 40 or explicitly asked
 
 ### Done — Phase 1 (Steps 1–4), CI green
 - [x] Step 1 — GitHub repo (https://github.com/AashrithAttelli27/custom-soc-project, public), full folder structure, `.gitignore`, `README.md`, `docs/CLAUDE.md`
-- [x] Step 2 — `rtl/cpu/fetch/counter.sv` lints clean (`verilator --lint-only -Wall`, 0 warnings)
-- [x] Step 3 — `tb/cpu/fetch/test-counter.py` (cocotb) passes
+- [x] Step 2 — Verilator lint proven on a throwaway module
+- [x] Step 3 — cocotb testbench proven end-to-end on the same throwaway
 - [x] Step 4 — project `Makefile` (`lint`/`sim`/`clean`) + `.github/workflows/ci.yml`; CI green
   - Verilator must be built from source in CI (apt-get version 5.020 too old for cocotb; need 5.036+, using 5.048 to match local)
   - `TOPLEVEL_LANG = verilog` in cocotb Makefiles even for `.sv` sources (cocotb quirk, not a bug)
-- [x] Counter/test-counter treated as throwaway toolchain-proof artifacts, not real fetch logic (counter.sv may still be sitting in `rtl/cpu/fetch/` alongside the real `fetch.sv` — harmless, can be deleted anytime)
+- [x] **`counter.sv` / `test-counter.py` deleted** (2026-08-08). Step 2/3 throwaway toolchain proofs; `fetch.sv` + `test-fetch.py` now exercise the same path more thoroughly on every CI run, and the wildcard-based discovery meant the throwaways were costing lint/sim time for zero signal. Recoverable from git history if ever needed.
 
 ### Done — Step 5: AXI4 interface definition
 - [x] `rtl/interconnect/axi4/axi4-interface.sv` — full 28-signal AXI4 interface (`axi4_if`), all 5 channels (AW/W/B/AR/R), parameterized (`DATA_WIDTH=128`, `ADDR_WIDTH=32`, `ID_WIDTH=4`)
 - [x] `master` and `slave` modports, both hand-derived signal-by-signal (VALID/content travels with sender, READY always travels back to sender)
 - [x] Lints clean under `make lint`
-- **Known naming tradeoff (accepted, not a bug):** kebab-case filenames (Decision 13) can never exactly match SV identifiers (no hyphens allowed in identifiers) for any multi-word name. Verilator's `DECLFILENAME` warning is suppressed project-wide via `-Wno-DECLFILENAME` in the root `Makefile`'s `lint` target. Actual filename is `axi4-interface.sv` (module/interface name `axi4_if`) — filename and identifier will not match going forward; this is expected.
+- **Known naming tradeoff (accepted, not a bug):** kebab-case filenames (Decision 13) can never exactly match SV identifiers (no hyphens allowed in identifiers) for any multi-word name. Verilator's `DECLFILENAME` warning is suppressed project-wide via `-Wno-DECLFILENAME` in the root `Makefile`'s `lint` target. This is expected and permanent.
 
-### Done — Step 6: Fetch stage (RTL + testbench, sim passing)
+### Done — Step 6: Fetch stage
 - [x] `rtl/cpu/fetch/fetch.sv` — RTL complete, lints clean
   - Ports: `clk`, `rst`, `flush_valid`/`flush_target`, `branch_redirect_valid`/`branch_redirect_target`, `stall`, `pc` (output)
-  - Parameters: `ADDR_WIDTH` (default 32, matches AXI4 interface's `ADDR_WIDTH`), `RESET_VECTOR` (default `'0` — FPGA case; sim testbench should instantiate with `RESET_VECTOR = 32'h8000_0000` per Decision 12a's reset-vector split)
-  - Priority chain (highest to lowest): **reset → flush → branch redirect → stall → PC+4 default**. Reasoning locked in: flush and branch redirect both abandon the current path entirely, so neither needs to wait on a pending memory response (stall only matters when *continuing* on the current path — i.e., it only meaningfully applies below both redirect types)
-  - PC and both redirect-target signals are `ADDR_WIDTH` bits, **not** 64 — this is address width (governed by Decision 12a's memory map, `0xFFFF_FFFF` ceiling), independent of XLEN/RV64 (register/data width). This distinction was a real point of confusion during the session and is worth re-confirming Aashrith retains it in the next session, not re-deriving from scratch — a quick check-in question ("why is PC 32 bits, not 64?") is enough to confirm before moving on, rather than a full re-derivation.
-  - No memory/ICache exists yet — fetch's `stall` input is a placeholder port for now; real driving logic arrives at Step 19
-- [x] `tb/cpu/fetch/test-fetch.py` — cocotb testbench, **all 8 cases pass**:
-  1. reset → PC = RESET_VECTOR
-  2. flush alone → PC = flush_target
-  3. branch redirect alone → PC = branch_redirect_target
-  4. stall alone → PC holds
-  5. nothing asserted → PC += 4
-  6. flush + branch_redirect → flush wins
-  7. flush + stall → flush wins (stall can't block a redirect)
-  8. branch_redirect + stall → branch redirect wins
-- [x] Linted together with `axi4-interface.sv` — root `Makefile` now auto-discovers all RTL, so this is structural rather than a one-off check
-- **Testbench structure:** `step(dut)` helper (edge + 1 ns settle) and `idle(dut)` helper (deassert all control inputs). Expected values compared against Python constants, not read back from DUT input ports. Failure messages print hex.
-- **Key testbench discipline (derived this session, applies to every future TB):** drive inputs → `await RisingEdge` → short `Timer` → read/assert → drive next inputs. `RisingEdge` resumes in the *active* region, before NBA updates land, so a read immediately after it returns the **stale** pre-edge value; the `Timer(1, units="ns")` nudge steps past the NBA settle. `ReadOnly()` is the alternative but forbids driving, which is awkward mid-test.
-- **False-green pattern to watch for:** a priority test is meaningless if PC already holds the expected value going in. Between priority cases, deassert everything and take a cycle so PC moves to `target + 4` — then a wrong-priority bug produces a different value and actually fails.
+  - Parameters: `ADDR_WIDTH` (default 32, matches AXI4 interface's `ADDR_WIDTH`), `RESET_VECTOR` (default `'0` — FPGA case; sim instantiates `32'h8000_0000` per Decision 12a)
+  - Priority chain (highest to lowest): **reset → flush → branch redirect → stall → PC+4 default**. Reasoning locked in: flush and branch redirect both abandon the current path entirely, so neither needs to wait on a pending memory response (stall only matters when *continuing* on the current path)
+  - PC and both redirect-target signals are `ADDR_WIDTH` bits, **not** 64 — address width (Decision 12a memory map, `0xFFFF_FFFF` ceiling) is independent of XLEN/RV64 (register/data width). **Retained and confirmed** — no longer needs re-checking.
+  - No memory/ICache exists yet — `stall` is a placeholder port; real driving logic arrives at Step 19
+- [x] `tb/cpu/fetch/test-fetch.py` — cocotb, **8/8 cases passing**, including all three priority tests that actually exercise the locked chain
+- [x] Merged to `main` via `feature/cpu-fetch`; CI green
 
-### Build system changes (this session)
-- Root `Makefile` now discovers rather than hardcodes:
-  - `RTL_SOURCES = $(shell find rtl -name '*.sv')` for `lint`
-  - `TB_DIRS = $(dir $(shell find tb -name Makefile))` for `sim` and `clean`, looped with `|| exit 1` so a failing TB stops the run (without it, CI can go green on a broken block)
-  - Rationale: wildcards fail *noisily* on files you didn't mean to include; explicit lists fail *silently* on files you forgot to add. For a CI gate, noisy-and-wrong beats quiet-and-incomplete.
-- `.PHONY: lint sim clean` **required** — `sim` collided with the existing `sim/` directory (Decision 13 structure) and Make reported "up to date" without running the recipe.
-- `tb/cpu/fetch/Makefile` updated off the Step 3 counter: `VERILOG_SOURCES`/`TOPLEVEL`/`MODULE` now point at fetch; `$(PWD)` → `$(CURDIR)` (`$(PWD)` is inherited from the shell and isn't reliably updated by `make -C`).
-- Parameter plumbing, single source of truth:
-  ```make
-  RESET_VECTOR ?= 0x80000000
-  COMPILE_ARGS += -GRESET_VECTOR=$(RESET_VECTOR)
-  export RESET_VECTOR
-  ```
-  Must sit **above** the cocotb `include`. Python side reads `int(os.environ["RESET_VECTOR"], 0)` — one definition, two consumers, no drift. Override the FPGA case with `make sim RESET_VECTOR=0x0`.
+#### ⚠ Step 6 deferred item — RV64C breaks the PC+4 default
+`fetch.sv`'s lowest-priority term is hardcoded `PC + 4`. That is correct **only for RV64I**. Decision 1 locks RV64IMA**C**, and the C extension is not optional in practice — the compiler emits compressed forms freely, interleaved with 32-bit instructions.
+
+Two distinct problems, with two distinct fixes:
+
+1. **Variable increment.** Instruction length is determined by bits `[1:0]` of the instruction word: `11` → 32-bit, anything else (`00`/`01`/`10`) → 16-bit. Next-PC must be `PC + 2` or `PC + 4` accordingly. **Fix:** a 2:1 mux feeding the lowest-priority input of the existing priority chain. The chain structure is unchanged; reset/flush/branch-redirect still override identically. *Small edit, but it introduces a new dependency — next-PC now reads fetched instruction data, which `fetch.sv` currently never touches.*
+2. **Split instructions.** If instructions may begin on any 2-byte boundary, a 32-bit instruction can straddle two aligned fetch words (low half in the word at `100`, high half in the word at `104`). These arrive on **different cycles**, so no mux can solve it — there is nothing to select between when only half exists. **Fix:** an **instruction alignment buffer**, a separate module between the ICache and decode holding partial words plus control state. Also wants to buffer more than one word: a single 4-byte fetch can contain two whole compressed instructions, and a 4-wide machine wants several instructions delivered per cycle.
+
+**Status:** *documented, not built.* The alignment buffer cannot be meaningfully built or tested until an ICache exists to feed it → **Step 19**. `fetch.sv` stays as-is and gains only the variable increment. Failure mode if forgotten: at Step 26 the first real compiled binary containing compressed instructions desynchronizes the fetch stream permanently after the first 2-byte instruction — every subsequent PC lands mid-instruction and decode consumes garbage. Not an occasional wrong answer; total execution failure.
+
+### Done — Build system rework (with Step 6)
+- Root `Makefile` auto-discovers RTL sources and testbench directories (no manual file lists)
+- `.PHONY` targets fixed; `$(CURDIR)` used throughout (sim subprocesses may run from a different working directory, so relative paths silently miss)
+- `RESET_VECTOR` plumbed end-to-end: one definition in the Makefile → Verilator `-G` → environment → Python. One definition, two consumers.
+
+#### Resolved — kebab-case vs. Python identifiers
+The constraint is narrower than it first appears. cocotb loads test files via `importlib.import_module()`, which takes a plain **string** — `test-fetch` resolves fine. Hyphens only break the `import x` / `from x import y` *statement*, which is parsed as an identifier.
+
+| File kind | Convention | Reason |
+|---|---|---|
+| cocotb entry points (`test-*.py`, named in `MODULE`) | **kebab-case**, unchanged | loaded by string, never imported |
+| importable shared helpers (`tb/common/*.py`) | **snake_case** | must survive a real `import` statement |
+
+Same class of exception already accepted for `axi4-interface.sv` / `axi4_if`: the filesystem convention yields exactly at the language-identifier boundary and nowhere else. Decision 13 is **not** amended — this is a logged exception.
+
+Two Makefile pieces this requires:
+```make
+export PYTHONPATH := $(CURDIR)/tb/common:$(PYTHONPATH)
+TB_DIRS := $(dir $(wildcard tb/*/*/Makefile))
+```
+`export` pushes the variable into the environment of every recipe subprocess — cocotb's Python is launched several layers down by the Verilator harness, so a plain Make variable would not reach it. `:=` expands immediately so repeated includes don't re-append. Keying discovery on **Makefile presence** (not directory existence) means helper directories can never be mistaken for testbenches — self-documenting, and it won't bite again at Step 8.
+
+### In progress — Step 7: Decode
+Output bundle fully derived (see *Decode Output Bundle* below). RTL not started.
+
+- [ ] `rtl/cpu/decode/decode.sv` — purely combinational
+- [ ] `tb/cpu/decode/test-decode.py` — exhaustive; Step 10 (rename) depends on this being right
 
 ### Next action
-**Step 7 — Decode.** RV64IMAC opcode/control, purely combinational. Test exhaustively before rename (Step 10) depends on it.
+Write `decode.sv`. Open sub-decision to make *before* writing the enum: whether `alu_op` is one wide shared enum covering ALU + M-extension ops, or split per functional unit. Then the testbench — immediate generation across all five formats (including negative values, where sign extension is where bugs hide) deserves dedicated cases.
 
-### Open item
-- `rtl/cpu/fetch/counter.sv` (Step 2 throwaway) is now being linted automatically by the RTL wildcard. Decide whether to delete it or keep it.
+**Open question from last session, unanswered:** why does a *branch* need dedicated hardware in fetch, when a load or store — which also computes an address — doesn't touch fetch at all? Good opener for the next session.
+
+---
+
+## Decode Output Bundle (Step 7) — derived, locked
+
+**Contract:** after decode, nothing downstream ever looks at the raw 32-bit instruction word again. Every field below was derived by walking forward through the locked steps and asking what each consumer demands.
+
+| Field | Kind | Consumers | Notes |
+|---|---|---|---|
+| `rs1`, `rs2`, `rd` | slice | rename, ROB | fixed bit positions in every format: `rs1`=[19:15], `rs2`=[24:20], `rd`=[11:7] |
+| `reg_write` | derived | rename, ROB | does this instruction write a register? |
+| `mem_write` | derived | ROB, LSU | store → release to memory at commit |
+| `is_branch` | derived | ROB, RS | |
+| `fu_select` | derived (enum) | RS | `FU_ALU` / `FU_MUL` / `FU_BRANCH` / `FU_LSU` |
+| `alu_op` | derived (enum) | ALU, mul unit | `ALU_ADD`, `ALU_SUB`, `ALU_XOR`, `ALU_SLT`, … |
+| `alu_src` | derived | rename, ALU | operand B from register or immediate |
+| `imm` | **computed** | ALU, LSU, branch unit | gather scattered bits per format, sign-extend to XLEN |
+| `mem_size` | derived | LSU | byte / half / word / double |
+| `mem_unsigned` | derived | LSU | load only — sign- vs zero-extend |
+
+Three fields are plain slices; one is real computed logic; the rest are **conclusions decode reaches so nobody downstream re-reads the instruction word**.
+
+### Reasoning behind each derived field (retain this)
+
+- **Opcode is the format discriminator.** Bits `[6:0]`, same position in every format. Read it first → know the format → know how to interpret everything else. `funct3` (3 bits, 8 values) can never be the primary discriminator across 100+ instructions; it narrows *within* a format. `funct7` narrows further. This layering shapes the RTL: outer decision on opcode, inner decisions on `funct3`/`funct7`.
+- **`reg_write` exists because formats reuse bit positions.** S-type has no `rd` field at all — bits `[11:7]` hold `imm[4:0]`. The encoding doesn't flag `rd`'s absence, it reuses the space. Decode reads the opcode, knows the format, and emits an explicit bit so rename never needs to know about formats.
+- **Stores and branches write no register.** `sd x5, 0(x6)` reads both registers and writes memory; `beq` reads both and redirects the PC. Allocating a rename tag for either would consume a free-list entry that is written by nobody and freed holding nothing. **This is the reason for the Decision 4 note that 96 rename tags < 128 ROB entries** — every instruction gets a ROB entry (in-order retire), only register-writers consume a tag.
+- **`reg_write` is suppressed when `rd == x0`.** `add x0, x1, x2` is a legal, compiler-emitted NOP. Asserting `reg_write` would consume a tag *and* corrupt the map table by pointing `x0` at a non-zero physical register.
+- **`alu_op` is an enum, not raw bits.** Handing the ALU opcode+`funct3` would force it to re-derive `add` vs `sub` from `funct7` — a second decoder inside the ALU, a third inside the mul unit. Decode absorbs the opcode/`funct3`/`funct7` cross-product once. Note `add` (R-type) and `addi` (I-type) both emit `ALU_ADD`; the register-vs-immediate difference is carried by `alu_src`, not `alu_op`.
+- **`fu_select` is coarser than `alu_op` on purpose.** The RS routes traffic and doesn't care whether it's `add` or `xor` — both go to the ALU. Different granularity, different decision, separate field.
+- **`alu_src` is needed by rename too, not just the ALU.** For an I-type instruction the `rs2` bit positions hold immediate bits, not a register number. Rename must not look up or wait on an operand that doesn't exist — an instruction stalling forever on a phantom source is a nasty bug.
+- **`imm` is genuine logic, not a slice.** Five formats scatter the immediate differently (S-type splits it; B-type splits *and* shuffles; J-type thoroughly scrambles). The encoding is arranged so a given immediate bit tends to come from the same wire across formats — cheap muxing, ugly to read. Decode selects the format, gathers, and sign-extends to XLEN.
+- **`mem_unsigned` is load-only.** There is no `sbu` — a store writes the register's low bits and drops the rest, nothing to extend. So `mem_unsigned` is a don't-care when `mem_write` is high: the testbench must either drive it to a fixed value or explicitly assert nothing about it.
+- **RV64 quirk:** `lw` sign-extends 4 bytes to 64; `lwu` zero-extends. RV32 had no such distinction. Same family as `ld`/`sd` and `addiw`/`addw` — check the RV64I table in the ISA spec when transcribing.
+
+**Scope caveat:** this bundle covers **RV64I + M only**. The **A** extension will add its own FU routing plus the `aq`/`rl` ordering pair; **C** is covered by the Step 6 deferred item above. Add both when reached — do not speculate now. Step 31 also extends this decode for custom0.
+
+**Nature of this step:** opcode encodings are arbitrary committee decisions, **not derivable from first principles**. Treat the RISC-V Unprivileged ISA spec (Ch. 24 instruction listings, RV32I/RV64I opcode maps) as the lookup table it is. Don't try to reason out mnemonics.
+
+### RISC-V instruction formats (reference)
+```
+R-type:  funct7      | rs2 | rs1 | funct3 |     rd      | opcode
+I-type:  imm[11:0]         | rs1 | funct3 |     rd      | opcode
+S-type:  imm[11:5]   | rs2 | rs1 | funct3 |  imm[4:0]   | opcode
+B-type:  imm[12|10:5]| rs2 | rs1 | funct3 | imm[4:1|11] | opcode
+U-type:  imm[31:12]                       |     rd      | opcode
+J-type:  imm[20|10:1|11|19:12]            |     rd      | opcode
+```
+
+| Format | Used by | Shape |
+|---|---|---|
+| R | `add`, `sub`, `xor`, `mul` | reg op reg → reg |
+| I | `addi`, `lw`, `ld`, `jalr` | reg op imm → reg |
+| S | `sb`, `sh`, `sw`, `sd` | two regs + imm, no dest |
+| B | `beq`, `bne`, `blt` | two regs + offset, no dest |
+| U | `lui`, `auipc` | 20-bit upper immediate → reg |
+| J | `jal` | large jump offset → reg |
+
+---
+
+## Design note — `x0` / `p0` hardwiring (affects Steps 9, 10, 18)
+
+`x0` is a real register slot in the encoding — nameable as `rs1`, `rs2`, or `rd` — but architecturally hardwired: reads return 0, writes are discarded. It buys a set of pseudo-instructions for free (`add x7, x0, x3` = move, `addi x0, x0, 0` = NOP, `beq x5, x0, L` = branch-if-zero, `jal x0, L` = jump discarding the link).
+
+In an OoO machine this needs an explicit answer, because rename substitutes physical tags and nothing downstream knows architectural `x0` was involved:
+
+- **Write side:** `reg_write` suppressed when `rd == 0` (see bundle above). So `x0`'s map table entry is never *updated* by any instruction.
+- **Read side:** sources are looked up unconditionally — rename does not special-case `x0`. So the entry is **read but never written**, meaning it must be correct from cycle 0 and stay correct forever.
+
+**Resolution — reserve `p0` at reset:**
+- Physical register `p0` permanently holds zero.
+- Map table initialized at reset so architectural `x0` → `p0`.
+- **`p0` is never placed on the free list**, so no instruction can ever be allocated it and overwrite the zero.
+- Arch map table gets the same initialization, so mispredict recovery restores it.
+
+Then everything downstream just works: a source read of `x0` returns `p0`, the RS marks it ready immediately (never in-flight), the FU reads zero.
+
+**This also explains the Decision 4 numbers:** 128 physical / 96 free-list / 32 arch. The 32 not on the free list are those holding committed architectural state at reset — including `p0`. The free list starts at 96 because 32 are already spoken for.
+
+*Implementation lands at Step 9, but it is a reset-initialization detail that is invisible until a test fails mysteriously — recorded here deliberately.*
+
+---
+
+## Execution model — bare metal (frame for Steps 19, 26, 37)
+
+Recorded because it frames the memory map and boot decisions, and because it's the thing most easily confused with how an OS-hosted program runs.
+
+**The address space is a numbered array of bytes.** The CPU emits an address; *what responds* depends entirely on the range. That is what Decision 12a is — a wiring plan for the crossbar's address decoder. Reading `0x1000_0004` doesn't touch memory; it returns UART status bits. Memory-mapped I/O = peripherals pretending to be memory so the CPU needs no special instructions.
+
+**Startup (FPGA):** at power-on DRAM is uninitialized garbage (DDR3 not trained), so the reset vector points at the boot ROM at `0x0000_0000` — real on-chip storage holding contents from bitstream configuration. Boot ROM initializes the memory controller, pulls the binary off SD over SPI, writes it to DRAM at `0x8000_0000`, jumps there. **Sim:** the testbench pre-loads the ELF into the behavioral DRAM model, so the reset vector is `0x8000_0000` directly. That is the Decision 12a reset-vector split.
+
+**Program layout at `0x8000_0000`,** placed by the linker script:
+```
+0x8000_0000  .text     machine code
+             .rodata   string literals, constant tables
+             .data     initialized globals
+             .bss      zero-init globals (size only, no bytes in the file)
+             heap  →   grows upward
+             ←  stack  grows downward from top of RAM
+```
+`boot.S` (Step 37) does exactly three things, because C cannot run until they're done: set SP to top of RAM, zero `.bss`, `jal main`. C assumes a working stack for locals/return addresses and assumes uninitialized globals are zero — neither is true at power-on.
+
+**Then it runs:** the PC walks forward through `.text` (the PC+increment path). Every fetch is a read at the PC, through the ICache once Step 19 exists. Branches/calls redirect it — that's the flush/redirect inputs. Loads and stores hit `.data`, `.bss`, the stack, or a peripheral register depending purely on the computed address. `uart_putc` is a store to `0x1000_0000` — same store instruction as writing a global, different address. **It doesn't end:** bare metal has no OS to return to; `main` returns to the stub, which spins or waits on interrupts.
+
+**What this design is NOT:** no filesystem, no OS, no virtual memory, no process abstraction. One program, one fixed address, running alone. `0x8000_0000` in the program *is* physical `0x8000_0000` on the DDR3 — no translation. The boot ROM's SD read is raw sector reads over SPI to a hardcoded address, not a filesystem operation.
+
+**What Linux would additionally require** (all listed under *v2 SoC Upgrades*, none in the 42 steps): an **MMU** — hardware page-table walker plus TLB, translating on every access, which is what makes per-process isolation possible; **S-mode** privilege separation (this design is M-mode only per Decision 11 v1a/v1b); and then filesystems, scheduling, `fork`, demand paging — all *software* sitting on those primitives.
+
+**The frame to keep:** the CPU doesn't know what an OS is. It fetches from the PC, executes, and traps when told. An OS is a program that uses traps and an MMU to give *other* programs the illusion of owning the machine. Build the primitives; the abstraction is software that could be added later.
+
+---
+
+## Working Style (governs every Claude interaction)
+
+### Socratic scope — refined
+| Domain | Mode |
+|---|---|
+| RTL, testbench logic, design reasoning (signal direction, bit widths, priority logic, field derivation) | **Socratic** — guide with questions toward the answer |
+| Build plumbing (Make syntax, tool invocation, environment setup, git commands) | **Direct** — lookup-table knowledge with no first-principles derivation. Give the answer *with* an explanation of what each piece does. |
+
+### Cadence — one question at a time
+Explain, *then* ask **one** question. Stacking three or four questions per turn has been flagged as too much and derails the derivation. When a wrong guess is made, explain why it's wrong via first-principles reasoning before giving the correct answer.
 
 ### Refresher pattern (apply automatically at conversation start after a gap)
-Aashrith is refreshing both SystemVerilog and Python throughout — treat prior exposure as fragile, not absent. Re-derive from first principles (plain Verilog/EE316 knowledge for SV; nothing assumed for Python) rather than assuming retention of previously-explained constructs, even ones covered earlier this same project. Don't re-explain unprompted mid-flow — wait for signals of uncertainty like this one.
+Refreshing both SystemVerilog and Python throughout — treat prior exposure as **fragile, not absent**. Re-derive from first principles (plain Verilog/EE316 knowledge for SV; nothing assumed for Python) rather than assuming retention, even for constructs covered earlier in this same project. Don't re-explain unprompted mid-flow — wait for signals of uncertainty.
 
-### Working style note
-Aashrith wants to derive answers himself with guided questioning, not be told the answer outright — including for reasoning steps (e.g. signal direction, bit widths), not just code. When a wrong guess is made, explain why it's wrong via first-principles questions before giving the correct answer.
+### Context length management
+Long build sessions hit context compaction. Warn proactively when a conversation is getting long enough to be at risk, so a fresh chat can be started deliberately rather than losing state silently. Update this file *before* starting the fresh chat.
+
+---
+
+## cocotb Testbench Discipline (learned at Step 6 — apply to every testbench)
+
+1. **Timing:** drive inputs → `await RisingEdge(dut.clk)` → `await Timer(1, units="ns")` → read/assert → drive next. `RisingEdge` resumes **before** nonblocking assignments land, so an immediate read returns the stale pre-edge value.
+2. **`always_ff` samples inputs as they were going into the edge**, so stimulus must be driven *before* the await, not after.
+3. **Sync vs. async reset** is determined entirely by whether `rst` appears in the sensitivity list as its own trigger.
+4. **False-green priority trap:** a priority test proves nothing if the DUT already holds the expected value going in. Insert a settling cycle with all signals deasserted between priority cases so each test transitions to a *different* value.
+5. **Drive every input explicitly** at the top of each test block rather than inheriting state from the previous one.
 
 ---
 
@@ -118,6 +262,8 @@ Aashrith wants to derive answers himself with guided questioning, not be told th
 Working OoO RV64 CPU + AI accelerator connected via AXI4, verified in Verilator, synthesized to FPGA.
 
 FPGA is **not** needed to start — Verilator covers ~90% of development. Buy/borrow an FPGA around week 6–7.
+
+*(Table below is the intended ordering. See the schedule reality check at the top — the calendar is no longer tracking these week numbers.)*
 
 | Weeks | Work |
 |-------|------|
@@ -184,11 +330,24 @@ CPU, GPU, and AI accelerator share one physical memory pool. No discrete per-uni
 **RV64IMAC.** Integer (I), Mul/Div (M), Atomics (A), Compressed (C). FP (F/D) deferred to post-summer. custom0–custom3 reserved for accelerator instructions.
 **Why:** Open standard, no licensing, mature toolchain (GCC/LLVM/Spike); custom opcode space is essential for the accelerator interface.
 
+**C extension detail (relevant from Step 6 on):** compressed forms are 16-bit encodings of the most common instructions, restricted so they fit (often only 8 of 32 registers reachable, smaller immediates, many two-operand forms where the destination doubles as a source). Each maps one-to-one onto a full 32-bit instruction — nothing new is computable. Payoff is code density (~25–30% smaller binaries → fewer ICache misses, less fetch bandwidth). Compressed and uncompressed are **freely interleaved** by the compiler; length is identified by bits `[1:0]` (`11` = 32-bit, else 16-bit). See the Step 6 deferred item for the two hardware consequences.
+
 ---
 
 ### Decision 2 — Microarchitecture
 **R10K-style out-of-order superscalar.** Explicit register renaming; ROB for in-order commit + precise exceptions; RS for OoO issue; free list + map table + arch map table; CDB for result broadcast.
 **Why:** Industry-standard OoO model. Validated by EECS470 (Michigan): 4 students built a 3-wide RV32IM OoO in 6 weeks, no AI tools.
+
+**Execute vs. commit (the distinction the ROB exists for):** an instruction has two endings. **Execution finishes** out of order, whenever operands and a functional unit are available — a younger instruction can finish long before an older one. **Commit (= retire)** happens strictly in program order from the ROB head, and is where the instruction's effect becomes irrevocably part of architectural state. The gap between them is what makes speculation safe: a speculatively-executed instruction's result may sit in a physical register (harmless — nothing reads it), but must not *count* until every older instruction has committed. If an older branch mispredicts first, the entry is squashed on the way out and never commits. Precise exceptions are the same mechanism: on a trap, everything younger is still uncommitted and can be discarded, so a clean architectural state at exactly one instruction boundary can be presented.
+
+**Three distinct commit actions** (drives the `reg_write` / `mem_write` / `is_branch` fields in the ROB entry):
+| Instruction | Action at commit |
+|---|---|
+| register-writer (`add`) | update arch map table entry for `rd` → this instruction's tag; return the **old** tag for `rd` to the free list |
+| store (`sd`) | release the store-queue entry to memory (deliberately *not* written at execute — memory can't be un-written if speculative) |
+| branch (`beq`) | effectively a no-op; the real work (PC redirect, map recovery) already happened at resolve |
+
+**ROB entries are filled from two sources.** Decode supplies everything derivable from the instruction word alone (`rd`, `reg_write`, `mem_write`, `is_branch`). The **old physical tag** for `rd` is *not* available to decode — it requires machine state — so rename reads it out of the map table at the moment it installs the new mapping and writes it into the ROB entry. General principle: decode supplies the word-derivable fields; anything needing machine state is added downstream.
 
 ---
 
@@ -213,7 +372,7 @@ Wider than the EECS470 3-wide reference; tunable down to 2 or 1 for debugging wi
 | Map table | 32 | Speculative rename mappings |
 | Arch map table | 32 | Committed state; restored on mispredict |
 
-*Note: 96 rename tags < 128 ROB entries is intentional — not every in-flight instruction writes a register (stores, branches).*
+*Note: 96 rename tags < 128 ROB entries is intentional — not every in-flight instruction writes a register (stores, branches). Every instruction needs a ROB entry for in-order retire; only register-writers consume a tag. See the Decode Output Bundle reasoning and the `x0`/`p0` design note — `p0` is one of the 32 reserved off-free-list registers.*
 
 ---
 
@@ -412,7 +571,7 @@ Each call: configure via custom0 → set up DMA → wait on interrupt → return
 | Verilator sim | `0x8000_0000` | Simulator pre-loads the ELF into the DRAM model — jump straight in |
 | FPGA | `0x0000_0000` (boot ROM) | DRAM isn't initialized at power-on; boot ROM must run first |
 
-In both cases the **application entry point** is `0x8000_0000` (RISC-V Linux convention; map stays valid when an OS is added). Make the reset vector a parameter.
+In both cases the **application entry point** is `0x8000_0000` (RISC-V Linux convention; map stays valid when an OS is added). Reset vector is a parameter — plumbed end-to-end from the Makefile as of Step 6.
 
 **12b — MIG wrapper:** Nexys Video DDR3 MIG exposes a **128-bit AXI4 slave**. Thin wrapper (~200 lines SV): AXI4 ID remapping (MIG has limited ID width), outstanding-request queue, optional ECC reporting. **FPGA-only** — simulation uses a behavioral DRAM model instead (see 12c), so the MIG wrapper itself is built late (Step 35), not early.
 
@@ -430,7 +589,9 @@ In both cases the **application entry point** is `0x8000_0000` (RISC-V Linux con
 
 **Naming (strict):** kebab-case for all files/dirs; letters/numbers/hyphens only (underscores allowed *inside* SV/C identifiers, never in filenames); no spaces. Extensions: `.sv`, `.py`, `.xdc`, `.md`. Test files under `tb/`, prefixed `tb-` (SV) or `test-` (Python).
 
-**Known collision — kebab-case vs. Python identifiers (recorded Step 6, decision deferred):** cocotb's `MODULE = test-fetch` works because cocotb resolves it via `importlib` string lookup, not a Python `import` statement. But a hyphenated name is **not a valid Python identifier**, so the moment a shared testbench helper module is wanted, `import test-utils` is a syntax error — not a lookup failure. Two options when that day comes (likely Step 7+, once a second testbench exists): use `importlib.import_module("test-utils")` at each call site, or carve an underscore exception for Python helper modules only. Same class of problem as the SV `DECLFILENAME` tradeoff above.
+**Logged exceptions to kebab-case** (both at language-identifier boundaries, neither amends the rule):
+1. SV module/interface identifiers can't contain hyphens → filename and identifier will not match for multi-word names (`axi4-interface.sv` / `axi4_if`). `DECLFILENAME` suppressed project-wide.
+2. Python **importable** helpers under `tb/common/` use snake_case, because `from x import y` parses `x` as an identifier. cocotb **entry points** stay kebab-case — cocotb loads them via `importlib.import_module()`, which takes a string.
 
 **Structure:**
 ```
@@ -446,7 +607,7 @@ custom-soc-project/
 │   ├── peripherals/{uart,timer,gpio,spi,plic}
 │   ├── memory/{mem-controller,boot-rom}
 │   └── soc-top.sv
-├── tb/{cpu/*,cache/*,interconnect,accelerator,peripherals,system}
+├── tb/{common(snake_case helpers),cpu/*,cache/*,interconnect,accelerator,peripherals,system}
 ├── sim/{verilator,modelsim}
 ├── sw/{boot,drivers,accel-api,tests}
 ├── fpga/{constraints,vivado(gitignored)}
@@ -466,13 +627,15 @@ Representative leaf files: `rtl/cpu/rename/{rename-stage,free-list,map-table}.sv
 // ================================================================
 ```
 
-**Branching — GitHub Flow:** `main` is always working and sim-passing. One feature branch per IP block (`feature/cpu-fetch`, …); PR → peer review → merge. No direct commits to `main`.
+**Branching — GitHub Flow:** `main` is always working and sim-passing. One feature branch per IP block (`feature/cpu-fetch`, `feature/cpu-decode`, …); PR → peer review → merge. No direct commits to `main`. **Create the branch before the first commit** — `git switch -c <branch>` first, or commits land on `main` (happened at Step 6, recovered with `git switch -c` + `git branch -f main origin/main` before pushing).
 
-**Commits:** `<block>: <imperative>` — e.g. `cpu/fetch: add PC register and next-PC mux`, `cache/l1-icache: implement MSHR for non-blocking misses`.
+**Commits:** `<block>: <imperative>` — e.g. `cpu/fetch: add PC register and next-PC mux`, `cache/l1-icache: implement MSHR for non-blocking misses`. Split fat commits into logical units; `git add` does not unstage anything already staged, and two `git commit` calls back-to-back only produce two commits if something is staged in between.
 
 **`.gitignore` (key):** `vivado/ *.jou *.log`, `sim/verilator/obj_dir/ *.vcd *.fst`, `__pycache__/ *.pyc`, `.DS_Store Thumbs.db`.
 
 **CI (every PR):** (1) Verilator `--lint-only` on all `.sv`; (2) cocotb sim for modified blocks; (3) pass/fail summary on the PR.
+**What CI is actually buying** (recorded because it's easy to forget): a clean-machine check independent of local toolchain state (the 5.020-vs-5.048 trap); mechanical enforcement of the always-green `main` rule; regression detection that compounds — near-zero value today, enormous by Phase 3 when a Step 17 CDB change silently breaks Step 10 rename; and a visible portfolio artifact on a public repo.
+*Future optimization, not yet worth doing:* cache the built Verilator binary with `actions/cache` keyed on the version string, once the from-source rebuild time becomes annoying.
 
 **GitHub topics:** `risc-v system-on-chip systemverilog computer-architecture fpga out-of-order ai-accelerator cache axi4 verilator`.
 
@@ -482,7 +645,7 @@ Representative leaf files: `rtl/cpu/rename/{rename-stage,free-list,map-table}.sv
 
 **Principle:** Aashrith writes every line. Claude explains/reviews/advises. No step is done until its testbench passes *and* every design choice behind it is understood.
 
-#### Phase 1 — Infrastructure (Week 1)
+#### Phase 1 — Infrastructure (Week 1) — ✅ DONE
 | Step | Task | Why this order |
 |------|------|----------------|
 | 1 | Repo, branching, README, .gitignore, CONTRIBUTING | Everything depends on the repo |
@@ -495,10 +658,10 @@ Representative leaf files: `rtl/cpu/rename/{rename-stage,free-list,map-table}.sv
 *Each stage gets its own cocotb testbench. The behavioral DRAM model (Decision 12c) serves as the memory stub from Step 16 on.*
 | Step | Task | Why this order |
 |------|------|----------------|
-| 6 | Fetch — PC reg, PC+4, stall/flush | First in pipeline |
-| 7 | Decode — RV64IMAC opcode/control (combinational) | Test exhaustively before rename |
-| 8 | Free list — circular buffer of free phys tags | Rename depends on it; build standalone |
-| 9 | Map table + arch map table | Rename depends on it; standalone first |
+| 6 | ✅ Fetch — PC reg, PC+4, stall/flush | First in pipeline. *RV64C variable increment deferred — see Step 6 note* |
+| 7 | ◀ **HERE** Decode — RV64IMAC opcode/control (combinational) | Test exhaustively before rename |
+| 8 | Free list — circular buffer of free phys tags | Rename depends on it; build standalone. *`p0` never enters the free list* |
+| 9 | Map table + arch map table | Rename depends on it; standalone first. *Reset-init `x0` → `p0` in both* |
 | 10 | Rename — decode → free list/map → dispatch | Integrates 8–9; test RAW/WAW/WAR removal |
 | 11 | ROB — alloc at dispatch, in-order commit at head | Core of precise state |
 | 12 | Reservation station — wakeup (CDB tag match) + select (oldest ready) | Depends on ROB tags; CDB inputs driven manually in isolation (real CDB at Step 17) |
@@ -512,7 +675,7 @@ Representative leaf files: `rtl/cpu/rename/{rename-stage,free-list,map-table}.sv
 #### Phase 3 — Memory System (Weeks 4–5)
 | Step | Task | Why this order |
 |------|------|----------------|
-| 19 | L1 ICache — 32KB/8-way/64 sets, non-blocking + MSHRs | Read-only, simpler than DCache |
+| 19 | L1 ICache — 32KB/8-way/64 sets, non-blocking + MSHRs. **+ instruction alignment buffer (RV64C)** — see Step 6 deferred item; separate module between ICache and decode, handles instructions split across fetch words | Read-only, simpler than DCache; the buffer needs a real ICache to be testable |
 | 20 | L1 DCache — write-back/write-allocate, store-queue integ, MSHRs | Reuses MSHR pattern |
 | 21 | L2 — 256KB exclusive (receives L1 evicts) | Test L1→L2 eviction |
 | 22 | LLC — ~1MB shared, on AXI4 | Test full miss L1→L2→LLC→mem |
@@ -523,7 +686,7 @@ Representative leaf files: `rtl/cpu/rename/{rename-stage,free-list,map-table}.sv
 |------|------|----------------|
 | 24 | gshare — 2-bit counters, global history | Placeholder; plug into fetch, measure |
 | 25 | Prefetcher — sequential next-line | Cuts cold ICache miss latency |
-| 26 | Full CPU integration — run real RV64 asm end-to-end | First true end-to-end CPU (caches in from Step 23) |
+| 26 | Full CPU integration — run real RV64 asm end-to-end | First true end-to-end CPU. **First point where compressed instructions appear in real compiled code — alignment buffer must exist** |
 | 27 | TAGE — 8 tables, replace gshare | Verify accuracy gain on loop-heavy code |
 
 #### Phase 5 — AI Accelerator (Weeks 6–7)
@@ -546,7 +709,7 @@ Representative leaf files: `rtl/cpu/rename/{rename-stage,free-list,map-table}.sv
 #### Phase 7 — Software + FPGA (Week 8)
 | Step | Task | Why this order |
 |------|------|----------------|
-| 37 | `boot.S` + linker script @ `0x8000_0000` | Must run before any C |
+| 37 | `boot.S` + linker script @ `0x8000_0000` | Must run before any C — set SP, zero `.bss`, `jal main` |
 | 38 | C drivers (uart/timer/gpio/spi/plic) | Also verify the peripheral RTL |
 | 39 | Accel C API (`aether_gemm`, `aether_conv2d` via im2col) | High-level over custom0 + DMA |
 | 40 | Vivado synthesis — fix timing, BRAM mapping, XDC; **check utilization vs Decision 7c** | FPGA reveals issues sim hides |
@@ -609,7 +772,7 @@ Representative leaf files: `rtl/cpu/rename/{rename-stage,free-list,map-table}.sv
 - Interconnect: crossbar → ring → mesh NoC
 - Multi-core: add CPU #2, verify coherency on shared data
 - Boot: bare-metal → OpenSBI port
-- OS: boot Linux (requires MMU + S-mode + SBI)
+- OS: boot Linux (**requires MMU + S-mode + SBI** — none of the three are in the 42 steps)
 
 ---
 
@@ -638,6 +801,7 @@ Representative leaf files: `rtl/cpu/rename/{rename-stage,free-list,map-table}.sv
 | `always @(*)` | `always_comb` | Explicit combinational intent |
 | Positional ports | `.port(signal)` | Always named |
 | — | `parameter int W = 8` | For all configurable values |
+| — | `typedef enum logic [N:0] {...}` | Needed for `fu_select` / `alu_op` at Step 7 |
 
 *Key insight: SV is a strict superset of Verilog — the EE316 stopwatch would compile unchanged. You're upgrading, not restarting.*
 
@@ -656,20 +820,20 @@ Representative leaf files: `rtl/cpu/rename/{rename-stage,free-list,map-table}.sv
 | Vivado | Week 6–7 | GUI-guided first use |
 | OpenLane2 | Post-summer | Tiny Tapeout docs + Zero-to-ASIC |
 
-**Week 1 order:** D1–2 Git/GitHub → D2–3 SV constructs → D3–4 Verilator lint → D4–5 cocotb → D5 Makefile + CI. End of week 1: working env + automated CI + tool understanding. Week 2: real RTL.
-
 ---
 
 ## Technology Stack
 | Layer | Tool |
 |-------|------|
 | HDL | SystemVerilog |
-| Simulation | Verilator (fast) + ModelSim/QuestaSim (waveforms) |
+| Simulation | Verilator 5.048 (built from source, local + CI) + ModelSim/QuestaSim (waveforms) |
 | Verification | cocotb → UVM for complex blocks |
 | FPGA synth | Vivado (AMD/Xilinx) |
 | Tapeout | OpenLane2 + sky130 (Tiny Tapeout) |
 | Analog | Xschem + ngspice |
 | PCB | KiCad |
+
+*Commercial EDA (Innovus, Calibre) confirmed **not** needed for this project.*
 
 ---
 
@@ -701,6 +865,7 @@ Representative leaf files: `rtl/cpu/rename/{rename-stage,free-list,map-table}.sv
 | Topic | Resource |
 |-------|----------|
 | SystemVerilog | HDLBits, ChipVerify |
+| **RISC-V encodings** | **Unprivileged ISA spec, Ch. 24 (instruction listings) + RV32I/RV64I opcode maps — the lookup table for Step 7** |
 | Computer Arch | Patterson & Hennessy, *Computer Org & Design: RISC-V Edition* |
 | Cache coherency | Nagarajan et al., *Primer on Memory Consistency & Cache Coherence* (free PDF) |
 | AXI4 | ARM AMBA AXI4 spec (free) + ZipCPU.com |
@@ -724,10 +889,12 @@ Claude Code reads `docs/CLAUDE.md` at session start — context restored automat
 ---
 
 ## Decisions Still Open
+- **`alu_op` encoding (Step 7, decide before writing the enum):** one wide shared enum covering ALU + M-extension ops, or split per functional unit.
 - LLC associativity: 8-way assumed; 8-way vs 16-way finalized at Step 22 (no BRAM impact).
 - AI accelerator scratchpad size: locked at Step 32, subtracted from BRAM headroom.
 - GPU memory budget (RF/L1/shared/L2): owned by the GPU phase on its target FPGA, not the summer board.
+- GPU cache line size: 128 B for clean coalescing vs. 64 B SoC-wide — decided in the GPU phase.
 
 ---
 
-*Last updated: 2026-07-25 — **Step 6 (Fetch) COMPLETE.** `test-fetch.py` passes all 8 cases including the three priority tests (flush>branch_redirect, flush>stall, branch_redirect>stall) that actually exercise the locked priority chain. Build system reworked: root Makefile auto-discovers RTL and TB dirs, `.PHONY` added (sim/ dir collision), `$(PWD)`→`$(CURDIR)`, RESET_VECTOR plumbed via `-G` + `export` with the Makefile as single source of truth. Next action: Step 7 (Decode). Steps 1–6 done; holding to original 8-week plan.*
+*Last updated: 2026-08-08 — Step 6 (Fetch) complete and merged: RTL + 8/8 cocotb cases including all three priority tests. Build system reworked (auto-discovery, `.PHONY`, `$(CURDIR)`, `RESET_VECTOR` plumbed end-to-end). Both carried items resolved: `counter.sv` deleted; kebab-case vs. Python identifiers settled (snake_case only for importable helpers in `tb/common/`, discovery keyed on Makefile presence). Step 7 (Decode) output bundle fully derived from consumer requirements — 10 fields, reasoning recorded. New permanent notes added: `x0`/`p0` reset reservation, bare-metal execution model, RV64C deferred items (variable PC increment at Step 6, instruction alignment buffer at Step 19). Schedule reality check added — 7/42 steps at ~4 weeks; the 8-week table is now intended ordering, not calendar.*
