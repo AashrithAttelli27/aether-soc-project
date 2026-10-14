@@ -243,3 +243,9 @@ Thumbs.db
 # Editor
 .vscode/settings.json
 
+
+# Serena language-server cache
+.serena/
+
+# cocotb / Verilator run artifacts
+*.profraw

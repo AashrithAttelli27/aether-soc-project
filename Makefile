@@ -9,7 +9,14 @@
 RTL_SOURCES = $(shell find rtl -name '*.sv')
 
 lint:
-	verilator --lint-only -Wall -Wno-DECLFILENAME $(RTL_SOURCES)
+	@for f in $(RTL_SOURCES); do \
+		if ! grep -qE '^[[:space:]]*module[[:space:]]' $$f; then \
+			echo "Skipping  $$f  (no module: interface/package, linted when instantiated)"; \
+			continue; \
+		fi; \
+		echo "Linting   $$f"; \
+		verilator --lint-only -Wall -Wno-DECLFILENAME $$f || exit 1; \
+	done
 
 TB_DIRS = $(dir $(shell find tb -name Makefile))
 
